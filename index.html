@@ -38,7 +38,7 @@
   .pickwrap{text-align:center;padding:10px 6px 4px;-webkit-tap-highlight-color:transparent}
   .pickhead{display:block;font-size:17px;font-weight:900}
   #fileInput{display:block;margin:14px auto 0;width:fit-content;max-width:100%;min-height:60px;
-    font-size:14px;color:var(--muted);cursor:pointer;background:transparent;border:none;padding:0}
+    font-size:14px;color:transparent;cursor:pointer;background:transparent;border:none;padding:0}
   #fileInput::file-selector-button,#fileInput::-webkit-file-upload-button{
     background:var(--vivid);color:#ffffff;border:none;border-radius:999px;
     font-weight:900;font-size:18px;font-family:inherit;padding:16px 30px;min-height:60px;margin-right:12px;cursor:pointer}
@@ -131,6 +131,7 @@
       <button id="importEdlBtn" class="alt">EDLを読み込む</button>
       <input type="file" id="edlInput" accept=".json,application/json" class="hidden" aria-label="EDLファイルを読み込む">
       <button id="exportVideoBtn" class="primary">動画を書き出す (MP4)</button>
+      <button id="shareBtn" class="alt hidden">共有する</button>
     </div>
     <div class="status" id="exportStatus"></div>
     <progress id="exportProgress" class="hidden" max="1" value="0"></progress>
@@ -213,7 +214,8 @@ drop.addEventListener('drop', e => { e.preventDefault(); if (e.dataTransfer.file
 fileInput.addEventListener('change', () => { if (fileInput.files[0]) setFile(fileInput.files[0]); fileInput.value = ''; });
 
 function setFile(f) {
-  state.file = f; state.segments = []; state.windows = []; state.pcm = null; state.preview = false;
+  state.file = f; state.segments = []; state.windows = []; state.pcm = null; state.preview = false; state.lastExport = null;
+  $('shareBtn').classList.add('hidden');
   if (state.url) URL.revokeObjectURL(state.url);
   state.url = URL.createObjectURL(f);
   const v = $('video'); v.src = state.url;
@@ -353,6 +355,14 @@ function currentEDL() {
     segments: state.segments };
 }
 function download(name, blob) { const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 4000); }
+$('shareBtn').addEventListener('click', async () => {
+  const ex = state.lastExport; if (!ex) return;
+  const file = new File([ex.blob], ex.name, { type: 'video/mp4' });
+  try {
+    if (navigator.canShare && navigator.canShare({ files: [file] })) await navigator.share({ files: [file] });
+    else if (navigator.share) await navigator.share({ title: ex.name });
+  } catch (e) { /* 共有シートを閉じた場合は何もしない */ }
+});
 $('exportEdlBtn').addEventListener('click', () => {
   const base = (state.file ? state.file.name.replace(/\.[^.]+$/, '') : 'autocut');
   download(`${base}.edl.json`, new Blob([JSON.stringify(currentEDL(), null, 2)], { type: 'application/json' }));
@@ -465,7 +475,10 @@ $('exportVideoBtn').addEventListener('click', async () => {
     }
     if (ctl.dead) return;
     const base = state.file.name.replace(/\.[^.]+$/, '');
-    download(`${base}_cut.mp4`, new Blob([data], { type: 'video/mp4' }));
+    const outBlob = new Blob([data], { type: 'video/mp4' });
+    state.lastExport = { blob: outBlob, name: `${base}_cut.mp4` };
+    download(state.lastExport.name, outBlob);
+    if (navigator.canShare) $('shareBtn').classList.remove('hidden');
     st.classList.add('done');
     st.textContent = '書き出し完了';
   } catch (e) {
