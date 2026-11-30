@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>WebCodecs 実測 — AutoCut Bench</title>
+<style>
+:root{--bg:#111418;--surface:#1a1f26;--surface2:#222933;--text:#e8ecf1;--muted:#9aa7b5;--border:#303a47;--accent:#4ade80;--accent-dim:#14532d;--danger:#f87171}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,"Segoe UI",sans-serif;font-size:15px;line-height:1.55}
+.wrap{max-width:880px;margin:0 auto;padding:16px 16px 48px}
+h1{font-size:20px;margin:8px 0 2px}
+h2{font-size:16px;margin:0 0 10px}
+.sub{color:var(--muted);font-size:13px;margin-bottom:16px}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:16px;margin-bottom:14px}
+button{background:var(--surface2);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:10px 16px;font-size:14px;cursor:pointer}
+button.primary{background:var(--accent-dim);border-color:var(--accent);color:#dcfce7;font-weight:600}
+button:disabled{opacity:.45;cursor:not-allowed}
+label.pick{display:inline-block;background:var(--accent-dim);border:1px solid var(--accent);color:#dcfce7;font-weight:600;border-radius:10px;padding:12px 20px;font-size:15px;cursor:pointer}
+input[type=file]{position:absolute;width:1px;height:1px;opacity:0;overflow:hidden}
+table{width:100%;border-collapse:collapse;font-size:13px}
+td,th{padding:5px 6px;border-bottom:1px solid var(--border);text-align:left}
+.ok{color:var(--accent)}.ng{color:var(--danger)}
+.status{font-size:13px;color:var(--muted);min-height:1.4em;white-space:pre-wrap}
+.status.err{color:var(--danger)}
+progress{width:100%;height:10px;accent-color:var(--accent)}
+.hidden{display:none}
+.result{font-size:15px;margin-top:8px}
+.result b{font-size:18px}
+a.dl{color:var(--accent)}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:10px}
+</style>
+</head>
+<body>
+<div class="wrap">
+<h1>⚡ WebCodecs 実測</h1>
+<div class="sub">この端末でハードウェアエンコードが使えるか、実ファイル変換が何秒かかるかを測ります。処理は全部この端末の中です。</div>
+
+<div class="card">
+<h2>1. 対応チェック</h2>
+<div class="status" id="supportStatus">チェック中…</div>
+<table id="supportTable" class="hidden">
+<tr><th>構成</th><th>エンコード</th><th>デコード</th></tr>
+</table>
+<div class="status" id="deviceInfo" style="margin-top:8px"></div>
+</div>
+
+<div class="card">
+<h2>2. 実ファイル変換ベンチ</h2>
+<label class="pick" for="fileInput">📁 動画ファイルを選ぶ</label>
+<input type="file" id="fileInput" accept="video/*">
+<div class="status" id="fileInfo"></div>
+<div class="row">
+<button id="benchFull" class="primary" disabled>全編を変換して測る</button>
+<button id="bench15" disabled>先頭15秒だけ測る</button>
+</div>
+<progress id="prog" class="hidden" max="1" value="0"></progress>
+<div class="status" id="benchStatus"></div>
+<div class="result" id="benchResult"></div>
+<div id="dlArea"></div>
+</div>
+
+<div class="card">
+<h2>3. 合成フレーム・エンコードベンチ（ファイル不要）</h2>
+<div class="row" style="margin-top:0">
+<button id="synth720">720p × 300フレーム</button>
+<button id="synth1080">1080p × 300フレーム</button>
+</div>
+<div class="status" id="synthStatus"></div>
+<div class="result" id="synthResult"></div>
+</div>
+
+<div class="card">
+<h2>結果</h2>
+<div class="status">終わったらコピーして、チャットに貼ってください。</div>
+<div class="row"><button id="copyBtn">結果をコピー</button></div>
+<div class="status" id="copyStatus"></div>
+</div>
+</div>
+
+<script type="module">
+'use strict';
+const $ = id => document.getElementById(id);
+const summary = [];
+const log = line => { summary.push(line);};
+
+/* ===== 端末情報 ===== */
+const ua = navigator.userAgent;
+$('deviceInfo').textContent = `UA: ${ua}\nCPUコア: ${navigator.hardwareConcurrency?? '?'} / メモリ目安: ${navigator.deviceMemory?? '?'}GB`;
+log(`UA: ${ua}`);
+log(`cores=${navigator.hardwareConcurrency?? '?'} memory=${navigator.deviceMemory?? '?'}GB`);
+
+/* ===== 1. 対応チェック ===== */
+const CONFIGS = [
+{ label: 'H.264 720p', codec: 'avc1.640028', width: 1280, height: 720},
+{ label: 'H.264 1080p', codec: 'avc1.640028', width: 1920, height: 1080},
+{ label: 'HEVC 1080p', codec: 'hvc1.1.6.L123.00', width: 1920, height: 1080},
+{ label: 'VP9 1080p', codec: 'vp09.00.10.08', width: 1920, height: 1080},
+{ label: 'AV1 1080p', codec: 'av01.0.05M.08', width: 1920, height: 1080},
+];
+async function checkSupport() {
+const st = $('supportStatus');
+if (!('VideoEncoder' in window) ||!('VideoDecoder' in window)) {
+st.classList.add('err'); st.textContent = 'このブラウザは WebCodecs に未対応です';
+log('WebCodecs: 未対応'); return;
+}
+const table = $('supportTable'); table.classList.remove('hidden');
+for (const c of CONFIGS) {
+let enc = false, dec = false;
+try {
+const r = await VideoEncoder.isConfigSupported({ codec: c.codec, width: c.width, height: c.height, bitrate: 8_000_000, framerate: 30, hardwareAcceleration: 'prefer-hardware'});
+enc =!!r.supported;
+} catch (e) { /* unsupported */}
+try {
+const r = await VideoDecoder.isConfigSupported({ codec: c.codec, codedWidth: c.width, codedHeight: c.height, hardwareAcceleration: 'prefer-hardware'});
+dec =!!r.supported;
+} catch (e) { /* unsupported */}
+const tr = document.createElement('tr');
+tr.innerHTML = `<td>${c.label}（HW優先）</td><td class="${enc? 'ok': 'ng'}">${enc? '✅ 可': '❌ 不可'}</td><td class="${dec? 'ok': 'ng'}">${dec? '✅ 可': '❌ 不可'}</td>`;
+table.appendChild(tr);
+log(`support ${c.label}: enc=${enc} dec=${dec}`);
+}
+st.textContent = 'チェック完了';
+}
+checkSupport();
+
+/* ===== 2. 実ファイル変換ベンチ（Mediabunny + WebCodecs） ===== */
+let mb = null, file = null, inputInfo = null;
+async function loadMb() {
+if (!mb) mb = await import('./mediabunny.js'); // mediabunny 1.66.5 同梱版（CDN依存なし）
+return mb;
+}
+$('fileInput').addEventListener('change', async () => {
+file = $('fileInput').files[0]; if (!file) return;
+const fi = $('fileInfo'); fi.classList.remove('err'); fi.textContent = '読み取り中…';
+$('benchFull').disabled = true; $('bench15').disabled = true;
+try {
+const { Input, ALL_FORMATS, BlobSource} = await loadMb();
+const input = new Input({ formats: ALL_FORMATS, source: new BlobSource(file)});
+const duration = await input.computeDuration();
+const track = await input.getPrimaryVideoTrack();
+inputInfo = { duration, width: track? track.displayWidth: 0, height: track? track.displayHeight: 0, codec: track? await track.getCodec(): '?'};
+fi.textContent = `${file.name}（${(file.size / 1048576).toFixed(1)}MB / ${duration.toFixed(1)}秒 / ${inputInfo.width}×${inputInfo.height} / ${inputInfo.codec}）`;
+log(`file: ${duration.toFixed(1)}s ${inputInfo.width}x${inputInfo.height} codec=${inputInfo.codec} size=${(file.size / 1048576).toFixed(1)}MB`);
+$('benchFull').disabled = false; $('bench15').disabled = false;
+} catch (e) {
+fi.classList.add('err'); fi.textContent = '読み取りに失敗: ' + e.message;
+}
+});
+
+async function runConversion(untilSec) {
+const st = $('benchStatus'), res = $('benchResult'), prog = $('prog'), dl = $('dlArea');
+st.classList.remove('err'); res.innerHTML = ''; dl.innerHTML = '';
+$('benchFull').disabled = true; $('bench15').disabled = true;
+prog.classList.remove('hidden'); prog.value = 0;
+try {
+const { Input, ALL_FORMATS, BlobSource, Output, Mp4OutputFormat, BufferTarget, Conversion} = await loadMb();
+const input = new Input({ formats: ALL_FORMATS, source: new BlobSource(file)});
+const output = new Output({ format: new Mp4OutputFormat({ fastStart: 'in-memory'}), target: new BufferTarget()});
+const conversion = await Conversion.init({
+input, output,
+video: { codec: 'avc', forceTranscode: true, hardwareAcceleration: 'prefer-hardware'},
+// 音声はコピー（変換対象は映像エンコードのみ）
+});
+if (!conversion.isValid) {
+const reasons = conversion.discardedTracks.map(t => `${t.track?.type?? '?'}: ${t.reason}`).join(' / ');
+throw new Error('変換できない構成です（破棄トラック: ' + reasons + '）');
+}
+conversion.onProgress = p => { prog.value = p;};
+const t0 = performance.now();
+if (untilSec) {
+await conversion.execute({ until: untilSec});
+const elapsed = (performance.now() - t0) / 1000;
+await conversion.cancel();
+const x = untilSec / elapsed;
+res.innerHTML = `先頭${untilSec}秒の変換: <b>${elapsed.toFixed(1)}秒</b>（実時間の <b>${x.toFixed(1)}倍速</b>）`;
+log(`transcode first${untilSec}s: ${elapsed.toFixed(2)}s (${x.toFixed(2)}x realtime)`);
+} else {
+await conversion.execute();
+const elapsed = (performance.now() - t0) / 1000;
+const dur = inputInfo? inputInfo.duration: 0;
+const x = dur / elapsed;
+const blob = new Blob([output.target.buffer], { type: 'video/mp4'});
+res.innerHTML = `全編 ${dur.toFixed(1)}秒の変換: <b>${elapsed.toFixed(1)}秒</b>（実時間の <b>${x.toFixed(1)}倍速</b> / 出力 ${(blob.size / 1048576).toFixed(1)}MB）`;
+log(`transcode full ${dur.toFixed(1)}s: ${elapsed.toFixed(2)}s (${x.toFixed(2)}x realtime) out=${(blob.size / 1048576).toFixed(1)}MB`);
+const a = document.createElement('a');
+a.href = URL.createObjectURL(blob); a.download = 'webcodecs_out.mp4'; a.textContent = '変換した動画を保存'; a.className = 'dl';
+dl.appendChild(a);
+}
+st.textContent = '完了';
+} catch (e) {
+st.classList.add('err'); st.textContent = '変換に失敗: ' + e.message;
+log('transcode error: ' + e.message);
+} finally {
+$('benchFull').disabled = false; $('bench15').disabled = false;
+}
+}
+$('benchFull').addEventListener('click', () => runConversion(0));
+$('bench15').addEventListener('click', () => runConversion(15));
+
+/* ===== 3. 合成フレーム・エンコードベンチ ===== */
+async function synthBench(width, height, frames = 300) {
+const st = $('synthStatus'), res = $('synthResult');
+st.classList.remove('err'); st.textContent = `${width}×${height} をエンコード中…`;
+$('synth720').disabled = true; $('synth1080').disabled = true;
+try {
+if (!('VideoEncoder' in window)) throw new Error('WebCodecs未対応');
+let bytes = 0, errors = null;
+const encoder = new VideoEncoder({
+output: chunk => { bytes += chunk.byteLength;},
+error: e => { errors = e;},
+});
+encoder.configure({ codec: 'avc1.640028', width, height, bitrate: 8_000_000, framerate: 30, hardwareAcceleration: 'prefer-hardware'});
+const canvas = new OffscreenCanvas(width, height);
+const ctx = canvas.getContext('2d');
+const t0 = performance.now();
+for (let i = 0; i < frames; i++) {
+const g = ctx.createLinearGradient(0, 0, width, height);
+g.addColorStop(0, `hsl(${i % 360},60%,40%)`); g.addColorStop(1, `hsl(${(i + 120) % 360},60%,25%)`);
+ctx.fillStyle = g; ctx.fillRect(0, 0, width, height);
+ctx.fillStyle = '#fff'; ctx.font = `bold ${Math.round(height / 12)}px sans-serif`;
+ctx.fillText(`frame ${i}`, (i * 7) % (width - 300), height / 2);
+const frame = new VideoFrame(canvas, { timestamp: i * 33333, duration: 33333});
+encoder.encode(frame, { keyFrame: i % 150 === 0});
+frame.close();
+if (encoder.encodeQueueSize > 4) await new Promise(r => encoder.addEventListener('dequeue', r, { once: true}));
+}
+await encoder.flush(); encoder.close();
+if (errors) throw errors;
+const elapsed = (performance.now() - t0) / 1000;
+const fps = frames / elapsed;
+res.innerHTML = `${width}×${height} × ${frames}フレーム: <b>${elapsed.toFixed(1)}秒</b>（<b>${fps.toFixed(0)} fps</b> / ${(frames / 30).toFixed(0)}秒ぶんの映像を実時間の <b>${(frames / 30 / elapsed).toFixed(1)}倍速</b>）`;
+log(`synth ${width}x${height} x${frames}: ${elapsed.toFixed(2)}s (${fps.toFixed(1)}fps)`);
+st.textContent = '完了';
+} catch (e) {
+st.classList.add('err'); st.textContent = '失敗: ' + e.message;
+log(`synth ${width}x${height} error: ` + e.message);
+} finally {
+$('synth720').disabled = false; $('synth1080').disabled = false;
+}
+}
+$('synth720').addEventListener('click', () => synthBench(1280, 720));
+$('synth1080').addEventListener('click', () => synthBench(1920, 1080));
+
+/* ===== 結果コピー ===== */
+$('copyBtn').addEventListener('click', async () => {
+const text = '\n' + summary.join('\n');
+try { await navigator.clipboard.writeText(text); $('copyStatus').textContent = 'コピーしました';}
+catch (e) {
+const ta = document.createElement('textarea'); ta.value = text; document.body.appendChild(ta);
+ta.select(); document.execCommand('copy'); ta.remove(); $('copyStatus').textContent = 'コピーしました';
+}
+});
+</script>
+</body>
+</html>
