@@ -1,0 +1,506 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="data:,">
+<title>AutoCut Web</title>
+<style>
+  :root{
+    color-scheme: light dark;
+    --bg:#f4f5f3; --surface:#ffffff; --surface2:#eceee9; --text:#1c2321; --muted:#5d6a64;
+    --border:#ccd2cb; --accent:#1d9e57; --accent-strong:#0f7a3e; --accent-ink:#ffffff;
+    --danger:#d43a31; --warn:#b07d10;
+    --wave-bg:#e7eae4; --wave-bar:#5b6a62;
+    --keep-tint:rgba(29,158,87,.20); --cut-tint:rgba(212,58,49,.14);
+  }
+  @media (prefers-color-scheme: dark){
+    :root{
+      --bg:#111418; --surface:#1a1f26; --surface2:#222933; --text:#e8ecf1; --muted:#9aa7b5;
+      --border:#303a47; --accent:#4ade80; --accent-strong:#14532d; --accent-ink:#dcfce7;
+      --danger:#f87171; --warn:#fbbf24;
+      --wave-bg:#0b0e11; --wave-bar:#cbd5e1;
+      --keep-tint:rgba(74,222,128,.16); --cut-tint:rgba(248,113,113,.18);
+    }
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,"Segoe UI","Hiragino Kaku Gothic ProN","Noto Sans JP",sans-serif;font-size:15px;line-height:1.55}
+  .wrap{max-width:880px;margin:0 auto;padding:16px 16px 48px}
+  .sub{color:var(--muted);font-size:13px;margin:2px 0 16px}
+  .card{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:16px;margin-bottom:14px}
+
+  /* ===== ファイル選択：ネイティブ input のボタン部分自体を大きく見せる ===== */
+  .pickwrap{border:2px dashed var(--border);border-radius:8px;min-height:132px;
+    text-align:center;padding:20px 14px;-webkit-tap-highlight-color:transparent}
+  .pickwrap.over{border-color:var(--accent)}
+  .pickhead{display:block;font-size:16px}
+  #fileInput{display:block;margin:14px auto 0;width:fit-content;max-width:100%;min-height:60px;
+    font-size:14px;color:var(--muted);cursor:pointer;background:transparent;border:none;padding:0}
+  #fileInput::file-selector-button,#fileInput::-webkit-file-upload-button{
+    background:var(--accent-strong);color:var(--accent-ink);border:1px solid var(--accent);border-radius:8px;
+    font-weight:700;font-size:18px;font-family:inherit;padding:16px 26px;min-height:60px;margin-right:12px;cursor:pointer}
+  .picksub{color:var(--muted);font-size:13px;margin-top:12px}
+
+  video{width:100%;border-radius:8px;background:#000;display:block}
+  .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+  .row + .row{margin-top:10px}
+  button{background:var(--surface2);color:var(--text);border:1px solid var(--border);border-radius:8px;
+    padding:8px 14px;font-size:14px;cursor:pointer;min-height:40px;touch-action:manipulation}
+  button:hover{border-color:var(--accent)}
+  button.primary{background:var(--accent-strong);border-color:var(--accent);color:var(--accent-ink);font-weight:600}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  label.param{display:flex;flex-direction:column;gap:2px;font-size:12px;color:var(--muted);flex:1;min-width:130px}
+  label.param span b{color:var(--text);font-size:13px}
+  input[type=range]{width:100%;accent-color:var(--accent);min-height:36px}
+  .stats{display:flex;gap:18px;flex-wrap:wrap;font-size:14px}
+  .stats b{font-size:18px}
+  .cut{color:var(--danger)}
+  canvas{width:100%;height:90px;display:block;background:var(--wave-bg);border-radius:8px;cursor:pointer}
+  .seglist{display:flex;flex-direction:column;gap:6px;max-height:340px;overflow-y:auto}
+  .seg{display:flex;align-items:center;gap:6px;background:var(--surface2);border:1px solid var(--border);border-radius:8px;padding:4px 8px 4px 4px;font-size:13px;min-height:44px}
+  .seg.off{opacity:.45}
+  .seg label{display:flex;align-items:center;padding:8px;cursor:pointer;min-height:36px;min-width:36px}
+  .seg input[type=checkbox]{width:20px;height:20px;accent-color:var(--accent);margin:0}
+  .seg .time{font-variant-numeric:tabular-nums;white-space:nowrap}
+  .seg .len{color:var(--muted);white-space:nowrap}
+  .seg button{padding:4px 10px;font-size:12px;margin-left:auto;min-height:36px}
+  .status{font-size:13px;color:var(--muted);min-height:1.4em;white-space:pre-wrap;margin-top:8px}
+  .status.err{color:var(--danger)}
+  progress{width:100%;height:10px;accent-color:var(--accent)}
+  .hidden{display:none}
+  .note{font-size:12px;color:var(--muted)}
+  a.dl{color:var(--accent)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <p class="sub">トーク動画の無音を自動でカットします。解析はすべてこの端末の中だけで行われ、動画が外部に送られることはありません。EDL形式は Python版 autocut.py と共通です。</p>
+
+  <div class="card">
+    <div class="pickwrap" id="drop">
+      <strong class="pickhead">動画ファイルを選んでください</strong>
+      <input type="file" id="fileInput" accept="video/*,audio/*" aria-label="動画ファイルを選ぶ">
+      <div class="picksub">上のボタンをタップすると写真・ファイルアプリが開きます<br>PCではこの枠へのドラッグ＆ドロップでもOK</div>
+    </div>
+    <p class="note" style="margin:10px 0 0">MP4（H.264 + AAC）推奨。まずは1〜3分程度の短い動画で試してください。</p>
+    <div class="status" id="fileStatus"></div>
+  </div>
+
+  <div class="card hidden" id="playerCard">
+    <video id="video" controls playsinline></video>
+    <div class="row" style="margin-top:10px">
+      <button id="previewBtn" class="primary" disabled>▶ プレビュー再生（カット後）</button>
+      <button id="normalBtn" disabled>通常再生</button>
+      <span class="note">プレビューは保持区間だけをつないで再生します（書き出し前の確認用）</span>
+    </div>
+  </div>
+
+  <div class="card hidden" id="analyzeCard">
+    <div class="row">
+      <label class="param"><span>無音のしきい値 <b id="thrVal">-35 dB</b></span>
+        <input type="range" id="thr" min="-60" max="-15" step="1" value="-35"></label>
+      <label class="param"><span>無音とみなす長さ <b id="silVal">0.5 秒</b></span>
+        <input type="range" id="minSil" min="0.2" max="2" step="0.1" value="0.5"></label>
+      <label class="param"><span>前後の余白（マージン） <b id="marVal">0.20 秒</b></span>
+        <input type="range" id="margin" min="0" max="0.6" step="0.05" value="0.2"></label>
+    </div>
+    <div class="row">
+      <button id="analyzeBtn" class="primary">音声を解析してカット案を作る</button>
+      <span class="status" id="analyzeStatus" style="margin-top:0"></span>
+    </div>
+    <canvas id="wave" class="hidden" width="1600" height="180" style="margin-top:12px"></canvas>
+    <p class="note" style="margin:8px 0 0">波形：緑＝残す区間 / 赤＝無音としてカットする区間。タップでその位置へジャンプ。</p>
+  </div>
+
+  <div class="card hidden" id="resultCard">
+    <div class="stats">
+      <div>元の長さ <b id="statOrig">-</b></div>
+      <div>カット後 <b id="statKept">-</b></div>
+      <div>削減 <b class="cut" id="statCut">-</b></div>
+      <div>区間数 <b id="statSegs">-</b></div>
+    </div>
+    <div class="row" style="margin:12px 0">
+      <button id="exportEdlBtn">EDL (JSON) を保存</button>
+      <button id="importEdlBtn">EDLを読み込む</button>
+      <input type="file" id="edlInput" accept=".json,application/json" class="hidden" aria-label="EDLファイルを読み込む">
+      <button id="exportVideoBtn" class="primary">動画を書き出す (MP4)</button>
+    </div>
+    <div class="status" id="exportStatus"></div>
+    <progress id="exportProgress" class="hidden" max="1" value="0"></progress>
+    <div class="seglist" id="segList" style="margin-top:12px"></div>
+  </div>
+
+  <p class="note">
+    既知の制約（v1）：音声デコードのためにファイル全体を一度メモリに読みます（長い・大きい動画はPC推奨）。
+    書き出しは FFmpeg.wasm（シングルスレッド）を使うため時間がかかります。まず短い動画で感触を掴んでください。
+  </p>
+</div>
+
+<script>
+'use strict';
+/* ===== 純粋ロジック ===== */
+const Core = {
+  // Float32 PCM -> 50ms窓ごとの dBFS 配列
+  windowsFromPCM(data, sampleRate, windowSec = 0.05) {
+    const win = Math.max(1, Math.round(sampleRate * windowSec));
+    const out = [];
+    for (let i = 0; i < data.length; i += win) {
+      let sum = 0; const n = Math.min(win, data.length - i);
+      for (let j = 0; j < n; j++) { const v = data[i + j]; sum += v * v; }
+      const rms = Math.sqrt(sum / n);
+      out.push({ t: (i / sampleRate), db: rms <= 1e-8 ? -100 : 20 * Math.log10(rms) });
+    }
+    return out;
+  },
+  // 窓配列 -> 保持区間 [{start,end,keep,...}] （autocut.py build_segments と同じ規則）
+  detectKeepSegments(windows, duration, p) {
+    const silences = [];
+    let runStart = null;
+    windows.forEach((w, idx) => {
+      const silent = w.db < p.thresholdDb;
+      if (silent && runStart === null) runStart = w.t;
+      if ((!silent || idx === windows.length - 1) && runStart !== null) {
+        const end = silent && idx === windows.length - 1 ? duration : w.t;
+        if (end - runStart >= p.minSilence) silences.push([runStart, end]);
+        runStart = null;
+      }
+    });
+    let keeps = [], cur = 0;
+    for (const [s, e] of silences) { if (s > cur) keeps.push([cur, s]); cur = Math.max(cur, e); }
+    if (cur < duration) keeps.push([cur, duration]);
+    keeps = keeps.map(([s, e]) => [Math.max(0, s - p.margin), Math.min(duration, e + p.margin)]);
+    const merged = [];
+    for (const k of keeps) {
+      const last = merged[merged.length - 1];
+      if (last && k[0] <= last[1]) last[1] = Math.max(last[1], k[1]); else merged.push([...k]);
+    }
+    let segs = merged.filter(([s, e]) => e - s >= p.minSegment);
+    if (segs.length === 0 && merged.length) segs = [merged.reduce((a, b) => (b[1] - b[0] > a[1] - a[0] ? b : a))];
+    return segs.map(([s, e], i) => ({ id: i, start: +s.toFixed(3), end: +e.toFixed(3), keep: true, reason: 'speech', label: '', score: null }));
+  },
+  buildFilterComplex(segments) {
+    const parts = [], labels = [];
+    segments.forEach((s, i) => {
+      parts.push(`[0:v]trim=start=${s.start}:end=${s.end},setpts=PTS-STARTPTS[v${i}]`);
+      parts.push(`[0:a]atrim=start=${s.start}:end=${s.end},asetpts=PTS-STARTPTS[a${i}]`);
+      labels.push(`[v${i}][a${i}]`);
+    });
+    parts.push(`${labels.join('')}concat=n=${segments.length}:v=1:a=1[vout][aout]`);
+    return parts.join(';');
+  }
+};
+window.Core = Core;
+
+/* ===== UI 状態 ===== */
+const $ = id => document.getElementById(id);
+const state = { file: null, url: null, duration: 0, windows: [], segments: [], pcm: null, preview: false };
+const fmt = s => { s = Math.max(0, s); const m = Math.floor(s / 60), ss = (s % 60).toFixed(1).padStart(4, '0'); return `${m}:${ss}`; };
+const params = () => ({ thresholdDb: +$('thr').value, minSilence: +$('minSil').value, margin: +$('margin').value, minSegment: 0.3 });
+
+function bindParam(inputId, labelId, format) {
+  $(inputId).addEventListener('input', () => { $(labelId).textContent = format(+$(inputId).value); });
+}
+bindParam('thr', 'thrVal', v => `${v} dB`);
+bindParam('minSil', 'silVal', v => `${v.toFixed(1)} 秒`);
+bindParam('margin', 'marVal', v => `${v.toFixed(2)} 秒`);
+
+/* ===== ファイル読み込み（input が枠全面を覆うのでタップは直接 input に当たる） ===== */
+const drop = $('drop'), fileInput = $('fileInput');
+drop.addEventListener('dragover', e => { e.preventDefault(); drop.classList.add('over'); });
+drop.addEventListener('dragleave', () => drop.classList.remove('over'));
+drop.addEventListener('drop', e => { e.preventDefault(); drop.classList.remove('over'); if (e.dataTransfer.files[0]) setFile(e.dataTransfer.files[0]); });
+fileInput.addEventListener('change', () => { if (fileInput.files[0]) setFile(fileInput.files[0]); fileInput.value = ''; });
+
+function setFile(f) {
+  state.file = f; state.segments = []; state.windows = []; state.pcm = null; state.preview = false;
+  if (state.url) URL.revokeObjectURL(state.url);
+  state.url = URL.createObjectURL(f);
+  const v = $('video'); v.src = state.url;
+  v.onloadedmetadata = () => {
+    state.duration = v.duration;
+    $('fileStatus').textContent = `${f.name}（${(f.size / 1048576).toFixed(1)} MB / ${fmt(v.duration)}）を読み込みました。下の「音声を解析してカット案を作る」を押してください。`;
+    $('playerCard').classList.remove('hidden');
+    $('analyzeCard').classList.remove('hidden');
+    $('resultCard').classList.add('hidden');
+    $('previewBtn').disabled = true;
+    $('normalBtn').disabled = false;
+    resetPreviewBtn();
+  };
+}
+
+/* ===== 解析 ===== */
+$('analyzeBtn').addEventListener('click', async () => {
+  if (!state.file) return;
+  const st = $('analyzeStatus'); st.classList.remove('err'); st.textContent = '音声をデコード中…（長い動画では少し時間がかかります）';
+  $('analyzeBtn').disabled = true;
+  try {
+    if (!state.pcm) {
+      const buf = await state.file.arrayBuffer();
+      const ctx = new OfflineAudioContext(1, 1, 16000);
+      const audio = await ctx.decodeAudioData(buf);
+      const len = audio.length, mono = new Float32Array(len);
+      for (let ch = 0; ch < audio.numberOfChannels; ch++) {
+        const d = audio.getChannelData(ch);
+        for (let i = 0; i < len; i++) mono[i] += d[i] / audio.numberOfChannels;
+      }
+      state.pcm = { data: mono, sampleRate: audio.sampleRate };
+      state.duration = audio.duration;
+    }
+    state.windows = Core.windowsFromPCM(state.pcm.data, state.pcm.sampleRate, 0.05);
+    state.segments = Core.detectKeepSegments(state.windows, state.duration, params());
+    st.textContent = `解析完了：${state.segments.length}区間を検出`;
+    renderResults(); drawWave();
+  } catch (e) {
+    st.classList.add('err');
+    st.textContent = '音声のデコードに失敗しました。MP4（H.264+AAC）などブラウザが再生できる形式で試してください。詳細: ' + e.message;
+  } finally { $('analyzeBtn').disabled = false; }
+});
+
+/* パラメータを変えたら、解析済みなら再判定だけ即実行 */
+['thr', 'minSil', 'margin'].forEach(id => $(id).addEventListener('change', () => {
+  if (state.windows.length) {
+    state.segments = Core.detectKeepSegments(state.windows, state.duration, params());
+    $('analyzeStatus').textContent = `解析完了：${state.segments.length}区間を検出`;
+    renderResults(); drawWave();
+  }
+}));
+
+/* ===== 波形 ===== */
+function drawWave() {
+  const c = $('wave'); c.classList.remove('hidden');
+  const g = c.getContext('2d'), W = c.width, H = c.height;
+  const cs = getComputedStyle(document.body);
+  const keepTint = cs.getPropertyValue('--keep-tint').trim() || 'rgba(74,222,128,.16)';
+  const cutTint = cs.getPropertyValue('--cut-tint').trim() || 'rgba(248,113,113,.18)';
+  const barColor = cs.getPropertyValue('--wave-bar').trim() || '#cbd5e1';
+  g.clearRect(0, 0, W, H);
+  const wins = state.windows, maxDb = -10, minDb = -70;
+  const x = t => (t / state.duration) * W;
+  g.fillStyle = cutTint; g.fillRect(0, 0, W, H);
+  g.fillStyle = keepTint;
+  for (const s of state.segments) if (s.keep) g.fillRect(x(s.start), 0, x(s.end) - x(s.start), H);
+  g.fillStyle = barColor;
+  // 画素列ごとに、その列が担当する時間範囲の最大 dB を描く。
+  // （窓数がキャンバス幅より少ない短い動画でも、最後の窓が右端まで引き伸ばされない）
+  for (let px = 0; px < W; px++) {
+    const i0 = Math.floor((px / W) * wins.length);
+    const i1 = Math.max(i0 + 1, Math.floor(((px + 1) / W) * wins.length));
+    let db = -100;
+    for (let i = i0; i < Math.min(i1, wins.length); i++) db = Math.max(db, wins[i].db);
+    const norm = Math.min(1, Math.max(0, (db - minDb) / (maxDb - minDb)));
+    const h = Math.max(1, norm * (H - 8));
+    g.fillRect(px, (H - h) / 2, 1, h);
+  }
+  c.onclick = e => {
+    const r = c.getBoundingClientRect();
+    $('video').currentTime = ((e.clientX - r.left) / r.width) * state.duration;
+  };
+}
+
+/* ===== 結果表示 ===== */
+function renderResults() {
+  $('resultCard').classList.remove('hidden');
+  const kept = state.segments.filter(s => s.keep);
+  const keptDur = kept.reduce((a, s) => a + (s.end - s.start), 0);
+  $('statOrig').textContent = fmt(state.duration);
+  $('statKept').textContent = fmt(keptDur);
+  $('statCut').textContent = state.duration ? `-${(100 * (1 - keptDur / state.duration)).toFixed(0)}%` : '-';
+  $('statSegs').textContent = `${kept.length} / ${state.segments.length}`;
+  $('previewBtn').disabled = kept.length === 0;
+  const list = $('segList'); list.innerHTML = '';
+  state.segments.forEach(s => {
+    const div = document.createElement('div'); div.className = 'seg' + (s.keep ? '' : ' off');
+    const lab = document.createElement('label');
+    const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = s.keep;
+    cb.setAttribute('aria-label', 'この区間を残す');
+    cb.addEventListener('change', () => { s.keep = cb.checked; renderResults(); drawWave(); });
+    lab.appendChild(cb);
+    const time = document.createElement('span'); time.className = 'time'; time.textContent = `${fmt(s.start)} → ${fmt(s.end)}`;
+    const len = document.createElement('span'); len.className = 'len'; len.textContent = `${(s.end - s.start).toFixed(1)}秒`;
+    const btn = document.createElement('button'); btn.type = 'button'; btn.textContent = '▶ この区間から再生';
+    btn.addEventListener('click', () => { const v = $('video'); state.preview = false; resetPreviewBtn(); v.currentTime = s.start; v.play(); });
+    div.appendChild(lab); div.appendChild(time); div.appendChild(len); div.appendChild(btn);
+    list.appendChild(div);
+  });
+}
+
+/* ===== プレビュー再生（保持区間だけつなぐ） ===== */
+const video = $('video');
+function resetPreviewBtn() { $('previewBtn').textContent = '▶ プレビュー再生（カット後）'; }
+function stopPreview() { state.preview = false; video.pause(); resetPreviewBtn(); }
+function nextKeepTime(t) {
+  const kept = state.segments.filter(s => s.keep);
+  for (const s of kept) { if (t < s.start - 0.02) return s.start; if (t >= s.start && t < s.end) return null; }
+  return Infinity;
+}
+video.addEventListener('timeupdate', () => {
+  if (!state.preview) return;
+  const jump = nextKeepTime(video.currentTime);
+  if (jump === Infinity) stopPreview();
+  else if (jump !== null) video.currentTime = jump;
+});
+$('previewBtn').addEventListener('click', () => {
+  if (state.preview) { stopPreview(); return; }
+  const kept = state.segments.filter(s => s.keep); if (!kept.length) return;
+  state.preview = true; video.currentTime = kept[0].start; video.play();
+  $('previewBtn').textContent = '⏸ プレビュー停止';
+});
+$('normalBtn').addEventListener('click', () => { state.preview = false; resetPreviewBtn(); video.currentTime = 0; video.play(); });
+
+/* ===== EDL 入出力（Python版 autocut.py と共通形式 v1） ===== */
+function currentEDL() {
+  return { version: 1, source: state.file ? state.file.name : '', duration: +state.duration.toFixed(3),
+    params: { noise_db: params().thresholdDb, min_silence: params().minSilence, margin: params().margin, min_segment: 0.3 },
+    segments: state.segments };
+}
+function download(name, blob) { const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 4000); }
+$('exportEdlBtn').addEventListener('click', () => {
+  const base = (state.file ? state.file.name.replace(/\.[^.]+$/, '') : 'autocut');
+  download(`${base}.edl.json`, new Blob([JSON.stringify(currentEDL(), null, 2)], { type: 'application/json' }));
+});
+$('importEdlBtn').addEventListener('click', () => $('edlInput').click());
+$('edlInput').addEventListener('change', async () => {
+  const f = $('edlInput').files[0]; if (!f) return;
+  try {
+    const edl = JSON.parse(await f.text());
+    if (!Array.isArray(edl.segments)) throw new Error('segmentsがありません');
+    state.segments = edl.segments; renderResults(); drawWave();
+    $('exportStatus').textContent = 'EDLを読み込みました';
+  } catch (e) { $('exportStatus').classList.add('err'); $('exportStatus').textContent = 'EDLの読み込みに失敗: ' + e.message; }
+  $('edlInput').value = '';
+});
+
+/* ===== 動画書き出し（FFmpeg.wasm 0.12 ESM / 単一スレッド動作） =====
+   構成の確定経緯（テスト動画 8秒＝トーン3秒+無音2秒+トーン3秒で実走検証）：
+   - 0.11 系はコアがメインスレッドで動く作りで、スマホでは処理中ずっと画面が
+     再描画されず、異常時も無言で固まった（実機で確認済み）ため不採用。
+   - 0.12 UMD 版は CDN 配信と両立しない（実測で失敗確定）：classWorkerURL を
+     渡すとモジュールワーカーとして起動されるが、UMD 用ワーカー(814)は
+     importScripts 前提の作りで "Cannot find module 'blob:...'" となり起動
+     できない。渡さなければ別オリジンのワーカーとしてブロックされる。
+   - 採用構成（実測で書き出し完走・出力 6.00 秒を複数回確認）：ESM 版を動的
+     import() で読み、worker.js を fetch して中の相対 import（./const.js と
+     ./errors.js のみ。どちらも末端モジュールで、それ以上の相対 import は
+     無いことを実ファイルで確認済み）を CDN の絶対 URL に書き換えてから
+     Blob 化して classWorkerURL に渡す。コアは @ffmpeg/core の dist/esm
+     （workerURL を渡さなければ SharedArrayBuffer 不要の単一スレッド動作。
+     @ffmpeg/core-mt は SAB 必須で COOP/COEP の無い環境では動かない）とし、
+     coreURL / wasmURL は toBlobURL で渡す。
+   - 0.12 の exec には 0.11 の既定引数（-y 等）が無いので、2回目以降の書き出しが
+     上書き確認で止まらないよう '-y' を明示する。
+   - 経過時間の表示と無応答ウォッチドッグ（ログも進捗も無い状態が続いたら
+     中止して理由を表示）は exportVideoBtn 側に実装。 */
+const FF_ESM = {
+  ffmpeg: 'https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.15/dist/esm',
+  util: 'https://cdn.jsdelivr.net/npm/@ffmpeg/util@0.12.2/dist/esm/index.js',
+  core: 'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/esm'
+};
+let ffmpeg = null;
+let ffUtil = null;
+let exportCtl = null; // 書き出し中の {stage, startedAt, lastAt, stallLimit, dead}
+const lastLogLines = [];
+function noteActivity() { if (exportCtl) exportCtl.lastAt = Date.now(); }
+async function ensureFFmpeg() {
+  if (ffmpeg) return ffmpeg;
+  const mods = await Promise.all([import(FF_ESM.ffmpeg + '/index.js'), import(FF_ESM.util)]);
+  ffUtil = mods[1];
+  const inst = new mods[0].FFmpeg();
+  inst.on('log', ({ message }) => {
+    noteActivity();
+    if (message) { lastLogLines.push(message); if (lastLogLines.length > 6) lastLogLines.shift(); }
+  });
+  inst.on('progress', ({ progress }) => {
+    noteActivity();
+    const p = $('exportProgress');
+    if (p) p.value = Math.min(1, Math.max(0, progress || 0));
+  });
+  // ワーカーは別オリジン URL から直接生成できないため、worker.js を取得し、
+  // 相対 import を CDN の絶対 URL に書き換えたうえで Blob URL 化して渡す。
+  const wres = await fetch(FF_ESM.ffmpeg + '/worker.js');
+  if (!wres.ok) throw new Error('worker.js の取得に失敗しました (HTTP ' + wres.status + ')');
+  const wsrc = (await wres.text())
+    .replaceAll('from "./', 'from "' + FF_ESM.ffmpeg + '/')
+    .replaceAll("from './", "from '" + FF_ESM.ffmpeg + '/')
+    .replaceAll('import "./', 'import "' + FF_ESM.ffmpeg + '/')
+    .replaceAll("import './", "import '" + FF_ESM.ffmpeg + '/');
+  const classWorkerURL = URL.createObjectURL(new Blob([wsrc], { type: 'text/javascript' }));
+  const [coreURL, wasmURL] = await Promise.all([
+    ffUtil.toBlobURL(FF_ESM.core + '/ffmpeg-core.js', 'text/javascript'),
+    ffUtil.toBlobURL(FF_ESM.core + '/ffmpeg-core.wasm', 'application/wasm')
+  ]);
+  await inst.load({ classWorkerURL, coreURL, wasmURL });
+  ffmpeg = inst;
+  return inst;
+}
+$('exportVideoBtn').addEventListener('click', async () => {
+  const kept = state.segments.filter(s => s.keep);
+  const st = $('exportStatus'); st.classList.remove('err');
+  if (!state.file) { st.textContent = '先に動画を読み込んでください'; return; }
+  if (!kept.length) { st.textContent = '保持区間がありません'; return; }
+  if (kept.length > 120) { st.textContent = `区間が${kept.length}個と多すぎます。しきい値や無音の長さを調整して減らしてから書き出してください（v1の上限120）。`; return; }
+  $('exportVideoBtn').disabled = true;
+  const prog = $('exportProgress'); prog.classList.remove('hidden'); prog.value = 0;
+  // 経過時間を毎秒表示し、ログも進捗も無い状態が続いたら「固まった」と判定して
+  // 中止＋理由表示する（以前の版はこのまま無言で固まり続けた）。
+  const ctl = { stage: '準備中…', startedAt: Date.now(), lastAt: Date.now(), stallLimit: 300 * 1000, dead: false };
+  exportCtl = ctl;
+  const timer = setInterval(() => {
+    if (ctl.dead) return;
+    const sec = Math.floor((Date.now() - ctl.startedAt) / 1000);
+    st.textContent = `${ctl.stage}（経過 ${sec} 秒）`;
+    if (Date.now() - ctl.lastAt > ctl.stallLimit) {
+      ctl.dead = true;
+      if (ffmpeg) { try { ffmpeg.terminate(); } catch (e) {} ffmpeg = null; }
+      st.classList.add('err');
+      st.textContent = 'FFmpegから応答がなく、書き出しを中止しました。通信環境の良い場所で再試行するか、より短い動画で試してください。EDLを保存してPC側（autocut.py）で書き出す方法もあります。';
+      prog.classList.add('hidden');
+      $('exportVideoBtn').disabled = false;
+    }
+  }, 1000);
+  const stage = t => { ctl.stage = t; ctl.lastAt = Date.now(); st.textContent = t; };
+  try {
+    stage('FFmpeg.wasm を読み込み中…（初回のみ約35MB、Wi-Fi推奨）');
+    const ff = await ensureFFmpeg();
+    if (ctl.dead) return;
+    ctl.stallLimit = 180 * 1000; ctl.lastAt = Date.now();
+    stage('動画を読み込み中…');
+    const ext = (state.file.name.match(/\.[^.]+$/) || ['.mp4'])[0].toLowerCase();
+    await ff.writeFile('input' + ext, await ffUtil.fetchFile(state.file));
+    if (ctl.dead) return;
+    const fc = Core.buildFilterComplex(kept);
+    stage(`書き出し中…（${kept.length}区間を結合。進捗バーと経過時間で進行状況が分かります）`);
+    let code = await ff.exec(['-y', '-i', 'input' + ext, '-filter_complex', fc, '-map', '[vout]', '-map', '[aout]', '-c:v', 'libx264', '-preset', 'veryfast', '-c:a', 'aac', 'output.mp4']);
+    let data = null;
+    if (code === 0) { try { data = await ff.readFile('output.mp4'); } catch (e) { data = null; } }
+    if (ctl.dead) return;
+    if (!data) {
+      // 音声トラック無し等の場合は映像のみで再試行
+      try { await ff.deleteFile('output.mp4'); } catch (e) {}
+      const parts = [], labels = [];
+      kept.forEach((s, i) => { parts.push(`[0:v]trim=start=${s.start}:end=${s.end},setpts=PTS-STARTPTS[v${i}]`); labels.push(`[v${i}]`); });
+      parts.push(`${labels.join('')}concat=n=${kept.length}:v=1:a=0[vout]`);
+      stage(`映像のみで書き出し中…（${kept.length}区間を結合）`);
+      code = await ff.exec(['-y', '-i', 'input' + ext, '-filter_complex', parts.join(';'), '-map', '[vout]', '-c:v', 'libx264', '-preset', 'veryfast', 'output.mp4']);
+      if (code !== 0) throw new Error(`FFmpegがエラー終了しました（終了コード ${code}）`);
+      data = await ff.readFile('output.mp4');
+    }
+    if (ctl.dead) return;
+    const base = state.file.name.replace(/\.[^.]+$/, '');
+    download(`${base}_cut.mp4`, new Blob([data], { type: 'video/mp4' }));
+    st.textContent = '書き出し完了：ダウンロードが始まります';
+  } catch (e) {
+    if (ctl.dead) return; // ウォッチドッグ側で中止済み
+    if (ffmpeg) { try { ffmpeg.terminate(); } catch (e2) {} ffmpeg = null; } // 壊れたインスタンスを次回に持ち越さない
+    st.classList.add('err');
+    const tail = lastLogLines.length ? `\nFFmpegログ末尾: ${lastLogLines[lastLogLines.length - 1]}` : '';
+    st.textContent = '書き出しに失敗しました。短い動画で試すか、EDLを保存してPC側（autocut.py）で書き出してください。詳細: ' + e.message + tail;
+  } finally {
+    clearInterval(timer);
+    if (exportCtl === ctl) exportCtl = null;
+    if (!ctl.dead) $('exportVideoBtn').disabled = false;
+  }
+});
+</script>
+</body>
+</html>
