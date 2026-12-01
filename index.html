@@ -666,7 +666,7 @@ $('autoSendBtn').addEventListener('click', async () => {
     await uploadResumable(token, edlBlob, `${base}.edl.json`, 'application/json', folderId, null);
     prog.value = 1;
     st.classList.add('done');
-    st.textContent = '送信完了。終わったらメールで届きます';
+    st.textContent = '受付完了。終わったらメールで届きます';
   } catch (e) {
     st.classList.add('err');
     st.textContent = '送信失敗: ' + e.message;
