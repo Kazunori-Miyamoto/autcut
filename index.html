@@ -602,6 +602,7 @@ function ensureDriveToken() {
     }
     const client = google.accounts.oauth2.initTokenClient({
       client_id: OAUTH_CLIENT_ID, scope: DRIVE_SCOPE,
+      hint: '190561044@ccalumni.meijo-u.ac.jp', // 送信先アカウントを固定し、選択画面を出さない
       callback: resp => {
         if (resp.error) { reject(new Error('Google認証に失敗: ' + resp.error)); return; }
         driveAuth = { token: resp.access_token, expiresAt: Date.now() + (resp.expires_in || 3600) * 1000 };
