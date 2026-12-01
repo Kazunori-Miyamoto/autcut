@@ -109,8 +109,10 @@
         <input type="range" id="thr" min="-60" max="-15" step="1" value="-35"></label>
       <label class="param"><span>無音とみなす長さ <b id="silVal">0.5 秒</b></span>
         <input type="range" id="minSil" min="0.2" max="2" step="0.1" value="0.5"></label>
-      <label class="param"><span>前後の余白（マージン） <b id="marVal">0.20 秒</b></span>
-        <input type="range" id="margin" min="0" max="0.6" step="0.05" value="0.2"></label>
+      <label class="param"><span>前の余白 <b id="marPreVal">0.30 秒</b></span>
+        <input type="range" id="marPre" min="0" max="0.6" step="0.05" value="0.3"></label>
+      <label class="param"><span>後の余白 <b id="marPostVal">0.20 秒</b></span>
+        <input type="range" id="marPost" min="0" max="0.6" step="0.05" value="0.2"></label>
     </div>
     <div class="row">
       <button id="analyzeBtn" class="primary">解析する</button>
@@ -173,11 +175,12 @@ const Core = {
     let keeps = [], cur = 0;
     for (const [s, e] of silences) { if (s > cur) keeps.push([cur, s]); cur = Math.max(cur, e); }
     if (cur < duration) keeps.push([cur, duration]);
-    keeps = keeps.map(([s, e]) => [Math.max(0, s - p.margin), Math.min(duration, e + p.margin)]);
+    keeps = keeps.map(([s, e]) => [Math.max(0, s - p.marginPre), Math.min(duration, e + p.marginPost)]);
     const merged = [];
     for (const k of keeps) {
       const last = merged[merged.length - 1];
-      if (last && k[0] <= last[1]) last[1] = Math.max(last[1], k[1]); else merged.push([...k]);
+      // 隙間が mergeGap 未満の区間はつなぐ（細切れの継ぎ目を減らす）
+      if (last && k[0] - last[1] < (p.mergeGap ?? 0.3)) last[1] = Math.max(last[1], k[1]); else merged.push([...k]);
     }
     let segs = merged.filter(([s, e]) => e - s >= p.minSegment);
     if (segs.length === 0 && merged.length) segs = [merged.reduce((a, b) => (b[1] - b[0] > a[1] - a[0] ? b : a))];
@@ -187,7 +190,10 @@ const Core = {
     const parts = [], labels = [];
     segments.forEach((s, i) => {
       parts.push(`[0:v]trim=start=${s.start}:end=${s.end},setpts=PTS-STARTPTS[v${i}]`);
-      parts.push(`[0:a]atrim=start=${s.start}:end=${s.end},asetpts=PTS-STARTPTS[a${i}]`);
+      // 継ぎ目のクリック・段差を消すため、各区間の音声に 10ms のマイクロフェードを付ける
+      const dur = s.end - s.start;
+      const fade = dur > 0.03 ? `,afade=t=in:st=0:d=0.01,afade=t=out:st=${(dur - 0.01).toFixed(3)}:d=0.01` : '';
+      parts.push(`[0:a]atrim=start=${s.start}:end=${s.end},asetpts=PTS-STARTPTS${fade}[a${i}]`);
       labels.push(`[v${i}][a${i}]`);
     });
     parts.push(`${labels.join('')}concat=n=${segments.length}:v=1:a=1[vout][aout]`);
@@ -200,14 +206,15 @@ window.Core = Core;
 const $ = id => document.getElementById(id);
 const state = { file: null, url: null, duration: 0, windows: [], segments: [], pcm: null, preview: false };
 const fmt = s => { s = Math.max(0, s); const m = Math.floor(s / 60), ss = (s % 60).toFixed(1).padStart(4, '0'); return `${m}:${ss}`; };
-const params = () => ({ thresholdDb: +$('thr').value, minSilence: +$('minSil').value, margin: +$('margin').value, minSegment: 0.3 });
+const params = () => ({ thresholdDb: +$('thr').value, minSilence: +$('minSil').value, marginPre: +$('marPre').value, marginPost: +$('marPost').value, minSegment: 0.3, mergeGap: 0.3 });
 
 function bindParam(inputId, labelId, format) {
   $(inputId).addEventListener('input', () => { $(labelId).textContent = format(+$(inputId).value); });
 }
 bindParam('thr', 'thrVal', v => `${v} dB`);
 bindParam('minSil', 'silVal', v => `${v.toFixed(1)} 秒`);
-bindParam('margin', 'marVal', v => `${v.toFixed(2)} 秒`);
+bindParam('marPre', 'marPreVal', v => `${v.toFixed(2)} 秒`);
+bindParam('marPost', 'marPostVal', v => `${v.toFixed(2)} 秒`);
 
 /* ===== ファイル読み込み ===== */
 const drop = $('drop'), fileInput = $('fileInput');
@@ -262,7 +269,7 @@ $('analyzeBtn').addEventListener('click', async () => {
 });
 
 /* パラメータを変えたら、解析済みなら再判定だけ即実行 */
-['thr', 'minSil', 'margin'].forEach(id => $(id).addEventListener('change', () => {
+['thr', 'minSil', 'marPre', 'marPost'].forEach(id => $(id).addEventListener('change', () => {
   if (state.windows.length) {
     state.segments = Core.detectKeepSegments(state.windows, state.duration, params());
     $('analyzeStatus').textContent = `解析完了：${state.segments.length}区間`;
@@ -353,7 +360,7 @@ $('normalBtn').addEventListener('click', () => { state.preview = false; resetPre
 /* ===== EDL 入出力（Python版 autocut.py と共通形式 v1） ===== */
 function currentEDL() {
   return { version: 1, source: state.file ? state.file.name : '', duration: +state.duration.toFixed(3),
-    params: { noise_db: params().thresholdDb, min_silence: params().minSilence, margin: params().margin, min_segment: 0.3 },
+    params: { noise_db: params().thresholdDb, min_silence: params().minSilence, margin_pre: params().marginPre, margin_post: params().marginPost, min_segment: 0.3, merge_gap: params().mergeGap },
     segments: state.segments };
 }
 function download(name, blob) { const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 4000); }
