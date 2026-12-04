@@ -698,8 +698,15 @@ async function ensureMediabunny() {
 }
 // テロップをフレーム下部に描く（白文字＋黒フチ）
 function drawTelop(ctx, W, H, lines) {
-  const px = Math.max(18, Math.round(H * 0.046));
+  let px = Math.max(18, Math.round(H * 0.046));
   ctx.font = `900 ${px}px "Noto Sans JP", sans-serif`;
+  // 縦動画では16字が横幅を超えるため、実測して収まる大きさまで下げる
+  const maxW = Math.max(...lines.map(l => ctx.measureText(l).width), 1);
+  const limitW = W * 0.94;
+  if (maxW > limitW) {
+    px = Math.max(12, Math.floor(px * limitW / maxW));
+    ctx.font = `900 ${px}px "Noto Sans JP", sans-serif`;
+  }
   ctx.textAlign = 'center'; ctx.textBaseline = 'alphabetic';
   const lineH = px * 1.28;
   const bottom = H - Math.round(H * 0.055);
