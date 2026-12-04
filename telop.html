@@ -144,6 +144,7 @@
       <button id="importEdlBtn" class="alt">EDLを読み込む</button>
       <input type="file" id="edlInput" accept=".json,application/json" class="hidden" aria-label="EDLファイルを読み込む">
       <button id="importSrtBtn" class="alt">字幕を読み込む</button>
+      <button id="asrBtn" class="alt">自動で文字起こし</button>
       <input type="file" id="srtInput" accept=".srt,.json" class="hidden" aria-label="字幕ファイル（SRT / cues JSON）を読み込む">
       <button id="exportVideoBtn" class="primary">動画を書き出す (MP4)</button>
       <button id="shareBtn" class="alt hidden">共有する</button>
@@ -151,6 +152,7 @@
     </div>
     <div class="status" id="exportStatus"></div>
     <progress id="exportProgress" class="hidden" max="1" value="0"></progress>
+    <progress id="asrProgress" class="hidden" max="1" value="0"></progress>
     <div class="seglist" id="segList" style="margin-top:12px"></div>
   </div>
 </div>
@@ -519,6 +521,139 @@ $('srtInput').addEventListener('change', async () => {
     updateTelopOverlay();
   } catch (e) { st.classList.add('err'); st.textContent = '字幕読み込み失敗: ' + e.message; }
   $('srtInput').value = '';
+});
+
+/* ===== 自動文字起こし（SenseVoice / sherpa-onnx WASM、ブラウザ内・無料） ===== */
+const Asr = {
+  ready: false, loading: null, vad: null, recognizer: null,
+  MODEL_URL: 'https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/model.int8.onnx',
+  WASM_URL: 'https://huggingface.co/spaces/k2-fsa/web-assembly-vad-asr-sherpa-onnx-zh-zipformer-ctc/resolve/main/sherpa-onnx-wasm-main-vad-asr.wasm',
+  CACHE_NAME: 'autcut-asr-v1',
+  loadScript(src) {
+    return new Promise((res, rej) => {
+      const sc = document.createElement('script');
+      sc.src = src; sc.onload = res;
+      sc.onerror = () => rej(new Error('script load failed: ' + src));
+      document.head.appendChild(sc);
+    });
+  },
+  async fetchModel(onStatus) {
+    try {
+      const cache = await caches.open(this.CACHE_NAME);
+      const hit = await cache.match(this.MODEL_URL);
+      if (hit) { onStatus('キャッシュからモデルを読み込み中…'); return await hit.arrayBuffer(); }
+    } catch (e) { /* キャッシュ不可ならDLへ */ }
+    const res = await fetch(this.MODEL_URL);
+    if (!res.ok) throw new Error('model fetch failed: ' + res.status);
+    const total = Number(res.headers.get('Content-Length') || 239233841);
+    const reader = res.body.getReader();
+    const chunks = []; let got = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value); got += value.length;
+      onStatus(`モデルをダウンロード中… ${Math.floor(got / total * 100)}%（初回のみ約240MB）`, got / total);
+    }
+    const buf = new Uint8Array(got);
+    let off = 0;
+    for (const c of chunks) { buf.set(c, off); off += c.length; }
+    try {
+      const cache = await caches.open(this.CACHE_NAME);
+      await cache.put(this.MODEL_URL, new Response(buf.buffer, { headers: { 'Content-Type': 'application/octet-stream' } }));
+    } catch (e) { /* キャッシュは任意 */ }
+    return buf.buffer;
+  },
+  async ensureEngine(onStatus) {
+    if (this.ready) return;
+    if (this.loading) return this.loading;
+    this.loading = (async () => {
+      onStatus('エンジンを読み込み中…');
+      const rt = new Promise(res => {
+        window.Module = {
+          locateFile: p => p.endsWith('.wasm') ? Asr.WASM_URL : (p.endsWith('.data') ? './sherpa-empty.data' : p),
+          setStatus: () => {},
+          onRuntimeInitialized: () => res()
+        };
+      });
+      await this.loadScript('./silero-vad-data.js');
+      await this.loadScript('./sherpa-onnx-vad.js');
+      await this.loadScript('./sherpa-onnx-asr.js');
+      await this.loadScript('./sherpa-onnx-wasm-main-vad-asr.js');
+      await rt;
+      const buf = await this.fetchModel(onStatus);
+      onStatus('モデルを配置中…');
+      window.FS.writeFile('sense-voice.onnx', new Uint8Array(buf));
+      const tok = await (await fetch('./sense-voice-tokens.txt')).arrayBuffer();
+      window.FS.writeFile('tokens.txt', new Uint8Array(tok));
+      window.FS.writeFile('silero_vad.onnx', Uint8Array.from(atob(window.SILERO_VAD_B64), c => c.charCodeAt(0)));
+      this.vad = createVad(window.Module);
+      this.recognizer = new OfflineRecognizer({
+        modelConfig: { debug: 0, tokens: './tokens.txt',
+          senseVoice: { model: './sense-voice.onnx', language: 'ja', useInverseTextNormalization: 1 } }
+      }, window.Module);
+      this.ready = true;
+    })();
+    return this.loading;
+  },
+  async transcribe(file) {
+    const SR = 16000;
+    const ab = await file.arrayBuffer();
+    const tmp = new AudioContext();
+    const decoded = await tmp.decodeAudioData(ab);
+    tmp.close();
+    const offCtx = new OfflineAudioContext(1, Math.max(1, Math.ceil(decoded.duration * SR)), SR);
+    const src = offCtx.createBufferSource();
+    src.buffer = decoded; src.connect(offCtx.destination); src.start();
+    const samples = (await offCtx.startRendering()).getChannelData(0);
+    const vad = this.vad, recognizer = this.recognizer;
+    vad.reset();
+    const cues = [];
+    const drain = () => {
+      while (!vad.isEmpty()) {
+        const seg = vad.front(); vad.pop();
+        const stream = recognizer.createStream();
+        stream.acceptWaveform(SR, seg.samples);
+        recognizer.decode(stream);
+        const text = (recognizer.getResult(stream).text || '').trim();
+        stream.free();
+        if (text) cues.push({ start: seg.start / SR, end: (seg.start + seg.samples.length) / SR, text });
+      }
+    };
+    const W = 512;
+    for (let i = 0; i < samples.length; i += W) {
+      vad.acceptWaveform(samples.subarray(i, Math.min(i + W, samples.length)));
+      drain();
+    }
+    vad.flush(); drain();
+    return cues;
+  }
+};
+$('asrBtn').addEventListener('click', async () => {
+  const st = $('exportStatus'); st.classList.remove('err');
+  if (!state.file) { st.textContent = '先に動画を選んでください'; return; }
+  const btn = $('asrBtn'); btn.disabled = true;
+  const prog = $('asrProgress');
+  try {
+    await Asr.ensureEngine((msg, frac) => {
+      st.textContent = msg;
+      if (frac != null) { prog.classList.remove('hidden'); prog.value = frac; }
+    });
+    prog.classList.add('hidden');
+    st.textContent = '文字起こし中…';
+    await new Promise(r => setTimeout(r, 30));
+    const t0 = performance.now();
+    const cues = await Asr.transcribe(state.file);
+    const secs = ((performance.now() - t0) / 1000).toFixed(1);
+    if (!cues.length) { st.textContent = '音声から文字が取れませんでした'; return; }
+    state.importedCues = cues;
+    st.textContent = `文字起こし完了（${cues.length}キュー / ${secs}秒）`;
+    updateTelopOverlay();
+  } catch (e) {
+    st.classList.add('err');
+    st.textContent = '文字起こし失敗: ' + e.message;
+    prog.classList.add('hidden');
+  }
+  btn.disabled = false;
 });
 
 /* ===== EDL 入出力（Python版 autocut.py と共通形式 v1） ===== */
