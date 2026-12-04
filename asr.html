@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AutoCut ASR検証</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: sans-serif; margin: 0; padding: 16px; background: #fff; color: #222; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .sub { color: #666; font-size: 13px; margin-bottom: 16px; }
+  button { background: #FF6B00; color: #fff; border: none; border-radius: 8px; padding: 12px 18px; font-size: 15px; cursor: pointer; }
+  button:disabled { background: #ccc; }
+  button.sub2 { background: #FFD900; color: #222; }
+  .row { margin: 14px 0; }
+  #status { font-size: 14px; color: #444; white-space: pre-wrap; }
+  progress { width: 100%; height: 14px; display: none; }
+  input[type=file] { font-size: 15px; }
+  .cue { border-bottom: 1px solid #eee; padding: 8px 0; font-size: 15px; }
+  .cue .t { color: #FF6B00; font-weight: bold; font-size: 13px; margin-right: 8px; }
+  #stats { font-size: 14px; background: #FFF7E6; border-radius: 8px; padding: 10px 12px; display: none; }
+</style>
+</head>
+<body>
+<h1>AutoCut ASR検証</h1>
+<div class="sub">SenseVoice（ブラウザ内文字起こし）の実機検証ページ</div>
+
+<div class="row">
+  <button id="loadBtn">モデルを読み込む（約240MB）</button>
+</div>
+<progress id="prog" max="100" value="0"></progress>
+<div class="row" id="status">エンジン初期化中…</div>
+
+<div class="row">
+  <input type="file" id="file" accept="video/*,audio/*" disabled>
+</div>
+<div class="row">
+  <button id="runBtn" disabled>文字起こしする</button>
+  <button id="srtBtn" class="sub2" disabled>SRTを保存</button>
+  <button id="jsonBtn" class="sub2" disabled>cues JSONを保存</button>
+</div>
+<div class="row" id="stats"></div>
+<div id="results"></div>
+
+<script>
+const MODEL_URL = 'https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/model.int8.onnx';
+const WASM_URL = 'https://huggingface.co/spaces/k2-fsa/web-assembly-vad-asr-sherpa-onnx-zh-zipformer-ctc/resolve/main/sherpa-onnx-wasm-main-vad-asr.wasm';
+const CACHE_NAME = 'autcut-asr-v1';
+const SR = 16000;
+
+const statusEl = document.getElementById('status');
+const progEl = document.getElementById('prog');
+const loadBtn = document.getElementById('loadBtn');
+const fileEl = document.getElementById('file');
+const runBtn = document.getElementById('runBtn');
+const srtBtn = document.getElementById('srtBtn');
+const jsonBtn = document.getElementById('jsonBtn');
+const statsEl = document.getElementById('stats');
+const resultsEl = document.getElementById('results');
+
+let runtimeReady = false;
+let modelReady = false;
+let vad = null;
+let recognizer = null;
+let lastCues = [];
+
+function setStatus(s) { statusEl.textContent = s; }
+
+window.Module = {
+  locateFile: function(path) {
+    if (path.endsWith('.wasm')) return WASM_URL;
+    if (path.endsWith('.data')) return './sherpa-empty.data';
+    return path;
+  },
+  setStatus: function(s) {
+    if (s && !modelReady) setStatus(s);
+  },
+  onRuntimeInitialized: function() {
+    runtimeReady = true;
+    setStatus('エンジン準備OK。モデルを読み込んでください（初回のみ約240MB、Wi-Fi推奨）。');
+    window.__asrReady = true;
+  }
+};
+</script>
+<script src="./silero-vad-data.js"></script>
+<script src="./sherpa-onnx-vad.js"></script>
+<script src="./sherpa-onnx-asr.js"></script>
+<script src="./sherpa-onnx-wasm-main-vad-asr.js"></script>
+<script>
+async function fetchModel() {
+  try {
+    const cache = await caches.open(CACHE_NAME);
+    const hit = await cache.match(MODEL_URL);
+    if (hit) {
+      setStatus('キャッシュからモデルを読み込み中…');
+      return await hit.arrayBuffer();
+    }
+  } catch (e) { /* cache unavailable: fall through to network */ }
+  const res = await fetch(MODEL_URL);
+  if (!res.ok) throw new Error('model fetch failed: ' + res.status);
+  const total = Number(res.headers.get('Content-Length') || 239233841);
+  const reader = res.body.getReader();
+  const chunks = [];
+  let got = 0;
+  progEl.style.display = 'block';
+  for (;;) {
+    const {done, value} = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    got += value.length;
+    progEl.value = Math.floor(got / total * 100);
+    setStatus('モデルをダウンロード中… ' + Math.floor(got / total * 100) + '%（' + (got / 1048576).toFixed(0) + 'MB / ' + (total / 1048576).toFixed(0) + 'MB）');
+  }
+  progEl.style.display = 'none';
+  const buf = new Uint8Array(got);
+  let off = 0;
+  for (const c of chunks) { buf.set(c, off); off += c.length; }
+  try {
+    const cache = await caches.open(CACHE_NAME);
+    await cache.put(MODEL_URL, new Response(buf.buffer, {headers: {'Content-Type': 'application/octet-stream'}}));
+  } catch (e) { /* caching is best-effort */ }
+  return buf.buffer;
+}
+
+async function loadModel() {
+  if (!runtimeReady) { setStatus('エンジン初期化を待っています…'); return; }
+  loadBtn.disabled = true;
+  try {
+    const modelBuf = await fetchModel();
+    setStatus('モデルを配置中…');
+    window.FS.writeFile('sense-voice.onnx', new Uint8Array(modelBuf));
+    const tok = await (await fetch('./sense-voice-tokens.txt')).arrayBuffer();
+    window.FS.writeFile('tokens.txt', new Uint8Array(tok));
+    const vadBytes = Uint8Array.from(atob(window.SILERO_VAD_B64), c => c.charCodeAt(0));
+    window.FS.writeFile('silero_vad.onnx', vadBytes);
+    setStatus('認識エンジンを作成中…');
+    vad = createVad(Module);
+    recognizer = new OfflineRecognizer({
+      modelConfig: {
+        debug: 0,
+        tokens: './tokens.txt',
+        senseVoice: { model: './sense-voice.onnx', language: 'ja', useInverseTextNormalization: 1 }
+      }
+    }, Module);
+    modelReady = true;
+    fileEl.disabled = false;
+    runBtn.disabled = false;
+    setStatus('モデル読み込み完了。動画か音声を選んで「文字起こしする」を押してください。');
+  } catch (e) {
+    loadBtn.disabled = false;
+    setStatus('モデル読み込みに失敗: ' + e.message);
+  }
+}
+loadBtn.addEventListener('click', loadModel);
+
+function transcribePcm(samples) {
+  vad.reset();
+  const cues = [];
+  const W = 512;
+  const drain = () => {
+    while (!vad.isEmpty()) {
+      const seg = vad.front();
+      vad.pop();
+      const stream = recognizer.createStream();
+      stream.acceptWaveform(SR, seg.samples);
+      recognizer.decode(stream);
+      const text = (recognizer.getResult(stream).text || '').trim();
+      stream.free();
+      if (text) {
+        cues.push({ start: seg.start / SR, end: (seg.start + seg.samples.length) / SR, text: text });
+      }
+    }
+  };
+  for (let i = 0; i < samples.length; i += W) {
+    vad.acceptWaveform(samples.subarray(i, Math.min(i + W, samples.length)));
+    drain();
+  }
+  vad.flush();
+  drain();
+  return cues;
+}
+
+async function fileToPcm16k(file) {
+  const ab = await file.arrayBuffer();
+  const tmp = new AudioContext();
+  const decoded = await tmp.decodeAudioData(ab);
+  tmp.close();
+  const off = new OfflineAudioContext(1, Math.max(1, Math.ceil(decoded.duration * SR)), SR);
+  const src = off.createBufferSource();
+  src.buffer = decoded;
+  src.connect(off.destination);
+  src.start();
+  const rendered = await off.startRendering();
+  return rendered.getChannelData(0);
+}
+
+function fmtT(sec) {
+  const m = Math.floor(sec / 60);
+  const s = sec - m * 60;
+  return m + ':' + s.toFixed(1).padStart(4, '0');
+}
+function fmtSrt(sec) {
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = Math.floor(sec % 60);
+  const ms = Math.floor((sec - Math.floor(sec)) * 1000);
+  const p = (n, l) => String(n).padStart(l, '0');
+  return p(h, 2) + ':' + p(m, 2) + ':' + p(s, 2) + ',' + p(ms, 3);
+}
+
+function showResults(cues, audioSec, procSec) {
+  lastCues = cues;
+  resultsEl.innerHTML = '';
+  for (const c of cues) {
+    const div = document.createElement('div');
+    div.className = 'cue';
+    const t = document.createElement('span');
+    t.className = 't';
+    t.textContent = fmtT(c.start) + '–' + fmtT(c.end);
+    div.appendChild(t);
+    div.appendChild(document.createTextNode(c.text));
+    resultsEl.appendChild(div);
+  }
+  statsEl.style.display = 'block';
+  statsEl.textContent = '音声 ' + audioSec.toFixed(1) + '秒 / 処理 ' + procSec.toFixed(1) + '秒（実時間の ' + (procSec / Math.max(audioSec, 0.01)).toFixed(2) + ' 倍）/ キュー ' + cues.length + ' 件';
+  srtBtn.disabled = cues.length === 0;
+  jsonBtn.disabled = cues.length === 0;
+}
+
+runBtn.addEventListener('click', async () => {
+  const file = fileEl.files[0];
+  if (!file) { setStatus('ファイルを選んでください。'); return; }
+  runBtn.disabled = true;
+  try {
+    setStatus('音声を取り出し中…');
+    const pcm = await fileToPcm16k(file);
+    setStatus('文字起こし中…');
+    await new Promise(r => setTimeout(r, 30));
+    const t0 = performance.now();
+    const cues = transcribePcm(pcm);
+    const procSec = (performance.now() - t0) / 1000;
+    showResults(cues, pcm.length / SR, procSec);
+    setStatus('完了');
+  } catch (e) {
+    setStatus('失敗: ' + e.message);
+  }
+  runBtn.disabled = false;
+});
+
+function download(name, text, mime) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([text], {type: mime}));
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+srtBtn.addEventListener('click', () => {
+  const srt = lastCues.map((c, i) => (i + 1) + '\n' + fmtSrt(c.start) + ' --> ' + fmtSrt(c.end) + '\n' + c.text + '\n').join('\n');
+  download('asr.srt', srt, 'text/plain');
+});
+jsonBtn.addEventListener('click', () => {
+  download('cues.json', JSON.stringify({cues: lastCues}, null, 1), 'application/json');
+});
+
+// headless検証用フック
+window.__asr = {
+  get ready() { return runtimeReady; },
+  get modelReady() { return modelReady; },
+  loadModel: loadModel,
+  transcribePcm: transcribePcm,
+  fileToPcm16k: fileToPcm16k
+};
+</script>
+</body>
+</html>
